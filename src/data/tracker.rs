@@ -34,6 +34,12 @@ pub struct Tracker {
     transcripts: Tails,
     /// 会话状态机日志（sdk/conversations/<会话>.log）
     states: Tails,
+    /// 新版 WorkBuddy 的前端日志（logs/renderer.log）：当前停在哪个会话记在这里
+    renderer_log: Tails,
+    /// 是否已经从 renderer.log 拿到过"当前会话"状态（拿到后就不再信旧的 startup-route.json）
+    route_from_renderer: bool,
+    /// 冷启动时如果 renderer.log 刚被轮转成空文件，只查一次 renderer.old.log 的尾部兜底
+    renderer_old_checked: bool,
     /// (会话, 状态日志路径, 上次查找时间)
     state_log: Option<(String, PathBuf, i64)>,
     /// (会话, 最后状态时间, 是否在干活)
@@ -85,6 +91,9 @@ impl Tracker {
             logs: Tails::default(),
             transcripts: Tails::default(),
             states: Tails::default(),
+            renderer_log: Tails::default(),
+            route_from_renderer: false,
+            renderer_old_checked: false,
             state_log: None,
             conv_state: None,
             seen_usage: HashSet::new(),
@@ -261,15 +270,57 @@ impl Tracker {
             .map(|t| t.conv.clone())
     }
 
-    /// WorkBuddy 把"当前停留的会话"写在 <user>/startup-route.json 里，
-    /// 形如 {"path":"/conversation/<uuid>", ...}，切换任务时会更新。
+    /// 当前停在哪个会话。
+    ///
+    /// 新版 WorkBuddy（5.13 起）不再更新 <user>/startup-route.json，
+    /// 而是把导航事件和心跳写进 ~/.workbuddy/logs/renderer.log：
+    ///   - `[conversation-nav] ... phase=committed ... to=<会话id|-> windowId=main`
+    ///   - `[perf] [heartbeat] appState {... "currentConversationId":"<id>"|null ...}`
+    /// 先读 renderer.log；没有 renderer 状态时才退回旧的 startup-route.json
+    /// （旧文件过期太久就忽略，免得一直显示很久以前的任务）。
     fn refresh_current_conv(&mut self) {
+        let renderer_path = self.wb_root().join("logs").join("renderer.log");
+        if renderer_path.is_file() {
+            for line in self.renderer_log.read_new(&renderer_path) {
+                if !line.contains("[conversation-nav]")
+                    && !line.contains("[perf] [heartbeat] appState")
+                {
+                    continue;
+                }
+                if let Some(route) = parse_renderer_route(&line) {
+                    self.route_from_renderer = true;
+                    self.apply_route(route);
+                }
+            }
+        }
+        // renderer.log 刚轮转、新文件里还没有心跳/导航时，从上一份日志尾部找最近一次状态
+        if !self.route_from_renderer && !self.renderer_old_checked {
+            self.renderer_old_checked = true;
+            let old_path = self.wb_root().join("logs").join("renderer.old.log");
+            if let Some(route) = last_renderer_route_in_tail(&old_path) {
+                self.route_from_renderer = true;
+                self.apply_route(route);
+            }
+        }
+        if self.route_from_renderer {
+            return;
+        }
         if self.route_path.is_none() {
             self.route_path = find_route_file(&self.wb_root());
         }
         let Some(path) = self.route_path.clone() else {
             return;
         };
+        // 老路由文件超过 7 天没更新说明新版已经不写它了，别拿陈旧值当当前任务
+        let fresh = fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs() < 7 * 24 * 3600)
+            .unwrap_or(false);
+        if !fresh {
+            return;
+        }
         let Ok(text) = fs::read_to_string(&path) else {
             return;
         };
@@ -279,7 +330,13 @@ impl Tracker {
         let Some(route) = v.get("path").and_then(|x| x.as_str()) else {
             return;
         };
-        match parse_route(route) {
+        if let Some(r) = parse_route(route).into_renderer_route() {
+            self.apply_route(r);
+        }
+    }
+
+    fn apply_route(&mut self, route: Route) {
+        match route {
             Route::Conv(id) => {
                 self.off_conv = false;
                 if self.current_conv.as_deref() != Some(id.as_str()) {
@@ -754,6 +811,15 @@ enum Route {
     Other,
 }
 
+impl Route {
+    fn into_renderer_route(self) -> Option<Route> {
+        match self {
+            Route::Other => None,
+            other => Some(other),
+        }
+    }
+}
+
 fn parse_route(route: &str) -> Route {
     // 新版 WorkBuddy 会在 id 后面带查询参数（如 ?startIntentToken=3），要剥掉
     let path = route.split(['?', '#']).next().unwrap_or(route).trim();
@@ -783,6 +849,93 @@ fn parse_route(route: &str) -> Route {
     }
 }
 
+/// 从 renderer.log 的一行里解析"当前会话"状态变化。
+///
+/// 返回 Some(Conv/LeftConv) 表示这一行给出了明确状态；返回 None 表示这一行
+/// 与本主题无关（例如其它辅助窗口的心跳，或 begin 阶段的事件）。
+fn parse_renderer_route(line: &str) -> Option<Route> {
+    if line.contains("[conversation-nav]") {
+        // 只认主窗口已经生效（committed）的切换
+        if !line.contains("phase=committed") || !line.contains("windowId=main") {
+            return None;
+        }
+        let p = line.find(" to=")? + " to=".len();
+        let to = line[p..].split_whitespace().next()?;
+        return Some(route_of_id(to));
+    }
+    if line.contains("[perf] [heartbeat] appState") {
+        // 心跳里只有主窗口的 conversationsLength > 0，其它辅助窗口都是 0
+        let p = line.find("conversationsLength")? + "conversationsLength".len();
+        let rest = &line[p..];
+        let colon = rest.find(':')?;
+        let digits: String = rest[colon + 1..]
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let n: usize = digits.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let q = line.find("currentConversationId")? + "currentConversationId".len();
+        let rest = &line[q..];
+        let colon = rest.find(':')?;
+        let after = rest[colon + 1..].trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        if after.starts_with("null") {
+            return Some(Route::LeftConv);
+        }
+        let id: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        if id.len() >= 8 {
+            return Some(Route::Conv(id));
+        }
+    }
+    None
+}
+
+/// 读文件最后最多 512KB，找出其中最后一条有效的 renderer 路由事件。
+/// 只在 renderer.log 没有给出状态时（例如刚轮转）冷启动兜底用。
+fn last_renderer_route_in_tail(path: &Path) -> Option<Route> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len == 0 {
+        return None;
+    }
+    let max = 512 * 1024u64;
+    let start = len.saturating_sub(max);
+    let mut f = fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.take(len - start).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut found = None;
+    for line in text.lines() {
+        // 从中间截断的第一行可能不完整，解析失败会自动跳过
+        if !line.contains("[conversation-nav]") && !line.contains("[perf] [heartbeat] appState")
+        {
+            continue;
+        }
+        if let Some(r) = parse_renderer_route(line) {
+            found = Some(r);
+        }
+    }
+    found
+}
+
+fn route_of_id(id: &str) -> Route {
+    let id = id.trim();
+    if id == "-" || id.is_empty() || id == "null" {
+        Route::LeftConv
+    } else if id.len() >= 8 {
+        Route::Conv(id.to_string())
+    } else {
+        Route::Other
+    }
+}
+
 /// <home>/.workbuddy/<用户 id>/startup-route.json
 fn find_route_file(wb_root: &Path) -> Option<PathBuf> {
     for e in fs::read_dir(wb_root).ok()?.flatten() {
@@ -797,6 +950,7 @@ fn find_route_file(wb_root: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn route_strips_query_string() {
@@ -816,6 +970,152 @@ mod tests {
             t.current_conv.as_deref(),
             Some("591fb422-bc44-42d1-abd9-3a0c252a01e1")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn nav_line(to: &str, phase: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-12-23T09:14:22.533Z","level":"info","scope":"renderer","message":["[conversation-nav] [ConversationNav] time=2026-12-23T09:14:21.596Z switchGeneration=12 phase={} trigger=route.replace source=projection from=- to={} windowId=main routeId={} displayedId={} controllerId={} connectionId={}"]}}"#,
+            phase, to, to, to, to, to
+        )
+    }
+
+    fn heartbeat_line(len: u32, current: Option<&str>) -> String {
+        let cur = match current {
+            Some(id) => format!("\\\"{}\\\"", id),
+            None => "null".to_string(),
+        };
+        format!(
+            r#"{{"timestamp":"2026-12-23T09:14:22.533Z","level":"info","scope":"renderer","message":["[perf] [heartbeat] appState {{\"conversationsLength\":{},\"teamRuntimeKeys\":0,\"currentConversationId\":{},\"docHidden\":false,\"route\":\"/app/index.html\"]}}"]}}"#,
+            len, cur
+        )
+    }
+
+    #[test]
+    fn parses_renderer_log_route_events() {
+        let a = "90cfb62c-18ce-49b3-84a5-4f9009501ffc";
+        let b = "1d9df519-45d9-42ef-8099-999be4237d84";
+        // 主窗口 committed 导航
+        assert_eq!(
+            parse_renderer_route(&nav_line(a, "committed")),
+            Some(Route::Conv(a.to_string()))
+        );
+        // begin 阶段还没生效，不能跟着切
+        assert_eq!(parse_renderer_route(&nav_line(b, "begin")), None);
+        // 离开会话（新任务页等）
+        assert_eq!(
+            parse_renderer_route(&nav_line("-", "committed")),
+            Some(Route::LeftConv)
+        );
+        // 其它窗口（没有 windowId=main）不认
+        let other = nav_line(a, "committed").replace("windowId=main", "windowId=settings");
+        assert_eq!(parse_renderer_route(&other), None);
+        // 心跳：主窗口 conversationsLength>0 才有意义
+        assert_eq!(
+            parse_renderer_route(&heartbeat_line(3, Some(a))),
+            Some(Route::Conv(a.to_string()))
+        );
+        assert_eq!(
+            parse_renderer_route(&heartbeat_line(3, None)),
+            Some(Route::LeftConv)
+        );
+        // 辅助窗口 conversationsLength=0：忽略
+        assert_eq!(parse_renderer_route(&heartbeat_line(0, None)), None);
+        assert_eq!(parse_renderer_route("随便一行"), None);
+    }
+
+    #[test]
+    fn follows_renderer_log_and_ignores_stale_route_file() {
+        let dir = std::env::temp_dir().join(format!("tokenbar-rl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let wb = dir.join(".workbuddy");
+        let uid = wb.join("u1");
+        fs::create_dir_all(wb.join("logs")).unwrap();
+        fs::create_dir_all(&uid).unwrap();
+
+        // 旧的 startup-route.json 还停在旧任务上
+        fs::write(
+            uid.join("startup-route.json"),
+            r#"{"path":"/conversation/old-conv-0001","savedAt":1}"#,
+        )
+        .unwrap();
+
+        // 日志里给新旧两个任务各写一条调用
+        let now = Local::now() - ChronoDuration::minutes(5);
+        let ts = now.format("%Y/%m/%d %H:%M:%S%.3f").to_string();
+        let day = now.format("%Y-%m-%d").to_string();
+        let day_dir = wb.join("logs").join(&day);
+        fs::create_dir_all(&day_dir).unwrap();
+        let mk = |conv: &str, req: &str, msg: &str, prompt: u32| {
+            format!(
+                "[{ts}] [Info] [SseMonitor#01] qua.end: {{\"conversation_id\":\"{conv}\",\"conversation_request_id\":\"{req}\",\"message_id\":\"{msg}\",\"model\":\"m\",\"request_type\":\"chat\",\"total_cost_ms\":\"1000\",\"ttft_ms\":\"500\",\"prompt_tokens\":\"{prompt}\",\"completion_tokens\":\"100\"}}\n"
+            )
+        };
+        let mut log = String::new();
+        log += &mk("old-conv-0001", "r-old", "m-old", 1111);
+        log += &mk("new-conv-0002", "r-new", "m-new", 2222);
+        fs::write(day_dir.join("wb.log"), log).unwrap();
+
+        let a = "new-conv-0002";
+        let b = "old-conv-0001";
+        fs::write(
+            wb.join("logs/renderer.log"),
+            format!(
+                "{}\n{}\n{}\n",
+                heartbeat_line(0, None),
+                nav_line(a, "committed"),
+                heartbeat_line(3, Some(a))
+            ),
+        )
+        .unwrap();
+
+        let mut t = Tracker::with_root(dir.clone());
+        t.poll();
+        let s = t.snapshot();
+        assert_eq!(s.current_conv, a, "应跟随 renderer.log 的当前会话");
+        assert_eq!(s.total.unwrap().input, 2222, "旧 startup-route 不能抢");
+
+        // 切到另一个会话（心跳先没更新也没关系，导航事件立即生效）
+        fs::OpenOptions::new()
+            .append(true)
+            .open(wb.join("logs/renderer.log"))
+            .unwrap()
+            .write_all(format!("{}\n", nav_line(b, "committed")).as_bytes())
+            .unwrap();
+        t.poll();
+        assert_eq!(t.snapshot().current_conv, b);
+        assert_eq!(t.snapshot().total.unwrap().input, 1111);
+
+        // 点"新对话"：导航到 - / 心跳 currentConversationId=null → 空态
+        fs::OpenOptions::new()
+            .append(true)
+            .open(wb.join("logs/renderer.log"))
+            .unwrap()
+            .write_all(
+                format!("{}\n", heartbeat_line(3, None)).as_bytes(),
+            )
+            .unwrap();
+        t.poll();
+        let s = t.snapshot();
+        assert_eq!(s.status, Status::NoData);
+        assert!(s.total.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn falls_back_to_old_renderer_log_tail() {
+        let dir = std::env::temp_dir().join(format!("tokenbar-oldrl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let wb = dir.join(".workbuddy");
+        fs::create_dir_all(wb.join("logs")).unwrap();
+        let a = "90cfb62c-18ce-49b3-84a5-4f9009501ffc";
+        // renderer.log 刚轮转成空文件，上一份日志尾部有最近一次状态
+        fs::write(wb.join("logs/renderer.old.log"), format!("{}\n", nav_line(a, "committed")))
+            .unwrap();
+        let mut t = Tracker::with_root(dir.clone());
+        t.refresh_current_conv();
+        assert_eq!(t.current_conv.as_deref(), Some(a));
         let _ = fs::remove_dir_all(&dir);
     }
 
