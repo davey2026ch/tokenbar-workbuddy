@@ -26,7 +26,13 @@ except Exception:
     pass
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILT = ROOT / "target" / "release" / "tokenbar.exe"
+WIN_TARGET = "x86_64-pc-windows-gnu"
+HOST_WINDOWS = sys.platform == "win32"
+BUILT = (
+    ROOT / "target" / "release" / "tokenbar.exe"
+    if HOST_WINDOWS
+    else ROOT / "target" / WIN_TARGET / "release" / "tokenbar.exe"
+)
 OUT = ROOT / "dist" / "Tokenbar.exe"
 
 
@@ -50,8 +56,15 @@ def build(stamp):
     env = dict(os.environ)
     # build.rs 会把它写进 exe，程序再写进 ini 的 [meta] packaged=
     env["TOKENBAR_BUILD_TIME"] = stamp
+    cmd = ["cargo", "build", "--release"]
+    if not HOST_WINDOWS:
+        # 在 macOS / Linux 上交叉编译 Windows exe（需要 MinGW 的 gcc 与 windres）
+        cmd += ["--target", WIN_TARGET]
+        env.setdefault(
+            "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", "x86_64-w64-mingw32-gcc"
+        )
     print(f"[1/3] 编译 release（打包时间 {stamp}）…")
-    r = subprocess.run(["cargo", "build", "--release"], cwd=ROOT, env=env)
+    r = subprocess.run(cmd, cwd=ROOT, env=env)
     if r.returncode != 0:
         raise SystemExit("编译失败")
 
@@ -93,7 +106,7 @@ def main():
     OUT.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(BUILT, OUT)
 
-    state = "skipped" if args.no_sign else sign(OUT)
+    state = "skipped" if args.no_sign or not HOST_WINDOWS else sign(OUT)
 
     print("\n打包完成")
     print(f"  文件   {OUT}")

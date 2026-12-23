@@ -30,10 +30,13 @@ fn main() {
         println!("cargo:warning=缺少 assets/icon.ico，exe 将没有图标");
         return;
     }
-    let Some(rc) = find_rc() else {
-        println!("cargo:warning=找不到 Windows SDK 的 rc.exe，exe 将没有图标");
+    // rc.exe（Windows SDK）或 windres（MinGW 交叉编译）都没有时才放弃图标
+    let rc_tool = find_rc();
+    let windres = if rc_tool.is_none() { find_windres() } else { None };
+    if rc_tool.is_none() && windres.is_none() {
+        println!("cargo:warning=找不到 rc.exe / windres，exe 将没有图标");
         return;
-    };
+    }
 
     // rc.exe 在工作目录里找图标，先拷到 OUT_DIR
     let local_ico = out_dir.join("icon.ico");
@@ -91,19 +94,45 @@ END
         return;
     }
     let res_path = out_dir.join("icon.res");
-    let ok = Command::new(&rc)
-        .current_dir(&out_dir)
-        .arg("/nologo")
-        .arg(format!("/fo{}", res_path.display()))
-        .arg(&rc_path)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let ok = if let Some(rc) = rc_tool {
+        Command::new(&rc)
+            .current_dir(&out_dir)
+            .arg("/nologo")
+            .arg(format!("/fo{}", res_path.display()))
+            .arg(&rc_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else if let Some(wr) = windres {
+        Command::new(&wr)
+            .current_dir(&out_dir)
+            .arg(&rc_path)
+            .arg("-O")
+            .arg("coff")
+            .arg("-o")
+            .arg(&res_path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
     if ok {
         println!("cargo:rustc-link-arg={}", res_path.display());
     } else {
-        println!("cargo:warning=rc.exe 编译资源失败，exe 将没有图标");
+        println!("cargo:warning=编译资源失败，exe 将没有图标");
     }
+}
+
+/// 在 macOS / Linux 上交叉编译 Windows 版时用 MinGW 的 windres 代替 rc.exe
+fn find_windres() -> Option<PathBuf> {
+    let tool = "x86_64-w64-mingw32-windres";
+    Command::new(tool)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|_| PathBuf::from(tool))
 }
 
 /// 找 Windows SDK 里最新一版的 rc.exe（PATH 里有就优先用）
